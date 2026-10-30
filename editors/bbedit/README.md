@@ -33,12 +33,14 @@ cp editors/bbedit/Typst.plist "Language Modules/"
 cp editors/bbedit/tinymist-bbedit "Language Servers/"
 cp editors/bbedit/Typst.json "Language Servers/Configuration/"
 cp "editors/bbedit/Sync Typst with Preview.sh" Scripts/
+cp "editors/bbedit/Sync Typst with Skim.py" Scripts/
 ```
 
 - `Typst.plist` is the language module: `.typ` files, syntax colouring, headings in the function menu, and the `BBLMLanguageServerInfo` entry that names the server, so nothing needs to be set in the Languages preferences.
 - `tinymist-bbedit` is a small Python proxy around `tinymist lsp`, see below.
 - `Typst.json` holds the server configuration (`initializationOptions` and `workspaceConfigurations`, see BBEdit’s [language server notes](https://www.barebones.com/support/bbedit/lsp-notes.html)).
 - `Sync Typst with Preview.sh` is a script for the Scripts menu that scrolls the preview to the cursor.
+- `Sync Typst with Skim.py` is a script for the Scripts menu that shows the cursor line in Skim, see below.
 
 Restart BBEdit: it reads language modules at launch. Open a `.typ` file; the status bar shows the language as “Typst” and the server starts.
 
@@ -53,6 +55,16 @@ The jump needs the proxy. BBEdit opens the file named in the `window/showDocumen
 The other direction: while you type, the preview follows the edit position shortly after the last keystroke, taken from the `textDocument/didChange` notifications. Moving the cursor without editing is invisible to the server, since LSP has no cursor notification; for that, “Sync Typst with Preview” in the Scripts menu scrolls the preview to the cursor (assign it a shortcut in the Menus & Shortcuts preferences). BBEdit cannot invoke server commands itself, so the script hands the position to the proxy over a Unix socket, and the proxy issues the `tinymist.scrollPreview` command.
 
 The server can only resolve a position directly behind a character of markup or math text, not in whitespace, markup syntax or code. The proxy keeps a copy of the open documents and moves each position to the nearest such place on the same or a nearby line before asking, so both ways of scrolling work from blank lines, list markers or the start of a word as well.
+
+### Previewing in Skim
+
+If you prefer a PDF viewer over the browser preview, compile with SyncTeX output and use [Skim](https://skim-app.sourceforge.io) like a LaTeX viewer:
+
+```bash
+tinymist compile --synctex --watch main.typ main.pdf
+```
+
+`--synctex` writes `main.synctex.gz` next to the PDF; `--watch` recompiles on every change. Open the PDF in Skim; with “Check for file changes” enabled in Skim’s General preferences it reloads after each build. “Sync Typst with Skim” in the Scripts menu (assign a shortcut in the Menus & Shortcuts preferences) runs Skim’s `displayline` for the cursor line, which scrolls the PDF there and shows the reading bar. Among Skim’s open documents it picks the one whose SyncTeX file lists the current source, so a public and a private variant of the same document can stay open side by side. For the other direction, choose BBEdit as the editor in Skim’s Sync preferences; Shift-Command-click in the PDF then opens the source line in BBEdit.
 
 ### Working with Multiple-File Projects
 
