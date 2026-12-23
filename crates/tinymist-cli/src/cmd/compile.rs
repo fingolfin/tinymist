@@ -68,7 +68,8 @@ pub async fn compile_main(args: CompileArgs) -> Result<()> {
 
     // Identifies the input and output
     let input = args.compile.declare.to_input((&cwd, &lock_dir));
-    let output = args.compile.to_task(input.id.clone(), &cwd)?;
+    let doc_id = input.id.clone();
+    let output = args.compile.to_task(doc_id.clone(), &cwd)?;
 
     if save_lock {
         LockFile::update(&lock_dir, |state| {
@@ -81,10 +82,10 @@ pub async fn compile_main(args: CompileArgs) -> Result<()> {
 
     // Prepares for the compilation
     let universe = (input, lock_dir.clone()).resolve()?;
-    let lock_dir = save_lock.then_some(lock_dir);
+    let lock = save_lock.then_some((lock_dir, doc_id));
 
     if args.watch {
-        return watch_main(universe, output.task, lock_dir, args.on_export).await;
+        return watch_main(universe, output.task, lock, args.on_export).await;
     }
 
     let world = universe.snapshot();
@@ -107,17 +108,29 @@ pub async fn compile_main(args: CompileArgs) -> Result<()> {
         std::process::exit(1);
     }
 
+    if let Some((lock_dir, doc_id)) = lock {
+        record_dependencies(lock_dir, doc_id, &compiled);
+    }
+
     // Exports the compiled project
-    ExportTask::do_export(output.task, compiled, lock_dir).await?;
+    ExportTask::do_export(output.task, compiled).await?;
 
     Ok(())
+}
+
+/// Records the route and dependencies of the document saved in the lock file.
+fn record_dependencies(lock_dir: ImmutPath, doc_id: Id, compiled: &LspCompiledArtifact) {
+    let mut updater = update_lock(lock_dir);
+    updater.update_materials(doc_id.clone(), compiled.world().depended_fs_paths());
+    updater.route(doc_id, PROJECT_ROUTE_USER_ACTION_PRIORITY);
+    updater.commit();
 }
 
 /// Recompiles and exports on every change of a depended file.
 async fn watch_main(
     verse: LspUniverse,
     task: ProjectTask,
-    lock_dir: Option<ImmutPath>,
+    lock: Option<(ImmutPath, Id)>,
     on_export: Option<String>,
 ) -> Result<()> {
     let export_target = if matches!(task, ProjectTask::ExportHtml(..)) {
@@ -136,7 +149,7 @@ async fn watch_main(
 
     // Exports run on their own task, so that compiling does not wait for them.
     let (artifact_tx, artifact_rx) = watch::channel(None);
-    tokio::spawn(export_loop(artifact_rx, task, lock_dir, on_export));
+    tokio::spawn(export_loop(artifact_rx, task, lock, on_export));
 
     let result = start_project(verse, Some(opts), move |compiler, interrupt, next| {
         if let Interrupt::Compiled(artifact) = &interrupt {
@@ -170,7 +183,7 @@ async fn watch_main(
 async fn export_loop(
     mut artifacts: watch::Receiver<Option<LspCompiledArtifact>>,
     task: ProjectTask,
-    lock_dir: Option<ImmutPath>,
+    lock: Option<(ImmutPath, Id)>,
     on_export: Option<String>,
 ) {
     while artifacts.changed().await.is_ok() {
@@ -178,7 +191,11 @@ async fn export_loop(
             continue;
         };
 
-        match ExportTask::do_export(task.clone(), artifact, lock_dir.clone()).await {
+        if let Some((lock_dir, doc_id)) = lock.clone() {
+            record_dependencies(lock_dir, doc_id, &artifact);
+        }
+
+        match ExportTask::do_export(task.clone(), artifact).await {
             Ok(response) => {
                 if let Some(command) = &on_export {
                     for path in exported_paths(response) {
