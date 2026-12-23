@@ -11,6 +11,24 @@
 #show: book-page.with(title: title)
 
 #if is-md-target {
+  // Literal Markdown: `m1alerts` nests its first paragraph in a second quote.
+  html.elem("m1verbatim", attrs: (block: "true", src: ```md
+  > [!WARNING]
+  > ## This is a temporary fork, not the official Tinymist
+  >
+  > Unless you need one of the additions below, use the original: [Myriad-Dreamin/tinymist](https://github.com/Myriad-Dreamin/tinymist). This branch is upstream's `main` with these additions:
+  >
+  > - `tinymist compile --synctex` writes a SyncTeX file next to the PDF, for forward and backward search between editor and PDF viewer ([#2766](https://github.com/Myriad-Dreamin/tinymist/pull/2766)).
+  > - `tinymist compile --watch` compiles again on every change, and `--on-export` runs a command after each export ([#2788](https://github.com/Myriad-Dreamin/tinymist/pull/2788)).
+  > - Support for the BBEdit editor, with scripts that show the cursor line in the preview or in Skim, see [editors/bbedit](/editors/bbedit).
+  > - Fix: `tinymist generate-script` writes commands that `tinymist compile` accepts ([#2790](https://github.com/Myriad-Dreamin/tinymist/pull/2790)).
+  > - Fix: `tinymist compile --save-lock` keeps the `--input` values ([#2791](https://github.com/Myriad-Dreamin/tinymist/pull/2791)).
+  >
+  > The branch is rebuilt on the current upstream and force-pushed from time to time. It goes away once upstream has these features. Do not report problems with the additions to upstream.
+  ```.text))
+}
+
+#if is-md-target {
   let image(src, alt: none) = html.elem("img", attrs: (src: src, alt: alt))
   link(
     "https://github.com/Myriad-Dreamin/tinymist/blob/main/LICENSE",
