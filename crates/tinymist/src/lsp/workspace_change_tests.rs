@@ -1538,7 +1538,16 @@ fn changing_to_different_main_file_forgets_compiler_state() {
         harness.drain_project_events();
 
         harness.compile_primary();
-        harness.assert_latest_diagnostics_present();
+        // The error is in the new main file.
+        let other_uri = harness.uri(OTHER_DEP);
+        harness.wait_for_diagnostics(
+            Duration::from_secs(2),
+            "diagnostics on the new main file",
+            false,
+            |publication, _| {
+                diagnostics_are_present_on_main(publication.diagnostics.as_ref(), &other_uri)
+            },
+        );
         assert_has_latest_success_doc(&harness, false);
     }
 }
