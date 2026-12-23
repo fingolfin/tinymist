@@ -23,6 +23,8 @@
   > - Support for the BBEdit editor, with scripts that show the cursor line in the preview or in Skim, see [editors/bbedit](/editors/bbedit).
   > - Fix: `tinymist generate-script` writes commands that `tinymist compile` accepts ([#2790](https://github.com/Myriad-Dreamin/tinymist/pull/2790)).
   > - Fix: `tinymist compile --save-lock` keeps the `--input` values ([#2791](https://github.com/Myriad-Dreamin/tinymist/pull/2791)).
+  > - Fix by others: completion keeps working while the document has errors ([#2785](https://github.com/Myriad-Dreamin/tinymist/pull/2785)).
+  > - Fix by others: a memory leak in the language server ([#2735](https://github.com/Myriad-Dreamin/tinymist/pull/2735)).
   >
   > The branch is rebuilt on the current upstream and force-pushed from time to time. It goes away once upstream has these features. Do not report problems with the additions to upstream.
   ```.text))
