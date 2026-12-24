@@ -12,7 +12,7 @@ use tinymist_task::ExportTarget;
 use tinymist_world::vfs::notify::{
     FilesystemEvent, MemoryEvent, NotifyDeps, NotifyMessage, UpstreamUpdateEvent,
 };
-use tinymist_world::vfs::{FileId, FsProvider, RevisingVfs, WorkspaceResolver};
+use tinymist_world::vfs::{FileChangeSet, FileId, FsProvider, RevisingVfs, WorkspaceResolver};
 use tinymist_world::{
     BundleCompilationTask, CompileSignal, CompileSnapshot, CompilerFeat, CompilerUniverse,
     DiagnosticsTask, EntryReader, EntryState, ProjectInsId, TaskInputs, WorldComputeGraph,
@@ -689,18 +689,26 @@ impl<F: CompilerFeat + Send + Sync + 'static, Ext: Default + 'static> ProjectCom
 
                 // Apply file system changes.
                 let dirty_tick = &mut self.dirty_shadow_logical_tick;
-                let (changes, is_sync, event) = event.split_with_is_sync();
-                let changes = std::iter::repeat_n(changes, 1 + self.dedicates.len());
+                let (mut changes, is_sync, event) = event.split_with_is_sync();
+                // Compiles read the unsaved content of these files instead.
+                let shadowed_changes = FileChangeSet::new_inserts(
+                    changes
+                        .inserts
+                        .extract_if(.., |(path, _)| self.estimated_shadow_files.contains(path))
+                        .collect(),
+                );
+                let changes =
+                    std::iter::repeat_n((changes, shadowed_changes), 1 + self.dedicates.len());
                 let proj = std::iter::once(&mut self.primary).chain(self.dedicates.iter_mut());
 
-                for (proj, changes) in proj.zip(changes) {
+                for (proj, (changes, shadowed_changes)) in proj.zip(changes) {
                     log::debug!(
                         "ProjectCompiler({}, rev={}): fs changes applying",
                         proj.verse.revision.get(),
                         proj.id
                     );
 
-                    proj.verse.increment_revision(|verse| {
+                    let changed = proj.verse.increment_revision(|verse| {
                         let mut vfs = verse.vfs();
 
                         // Handle delayed upstream update event before applying file system
@@ -714,6 +722,11 @@ impl<F: CompilerFeat + Send + Sync + 'static, Ext: Default + 'static> ProjectCom
                             proj.reason.merge(reason_by_mem());
                         }
                         vfs.notify_fs_changes(changes);
+                        drop(vfs);
+
+                        let changed = verse.vfs_changed();
+                        verse.vfs().notify_fs_changes(shadowed_changes);
+                        changed
                     });
 
                     log::debug!(
@@ -722,7 +735,9 @@ impl<F: CompilerFeat + Send + Sync + 'static, Ext: Default + 'static> ProjectCom
                         proj.verse.revision.get(),
                     );
 
-                    if !self.ignore_first_sync || !is_sync {
+                    // The first sync repeats what the last compile read. A sync that
+                    // differs from it reports a change that no watcher event did.
+                    if !self.ignore_first_sync || !is_sync || changed {
                         proj.reason.merge(reason_by_fs());
                     }
                 }
@@ -1880,6 +1895,44 @@ mod tests {
             .world
             .source_by_path(&workspace.path(path))
             .is_err()
+    }
+
+    /// See <https://github.com/Myriad-Dreamin/tinymist/issues/2697>.
+    #[test]
+    fn sync_of_file_changed_since_last_compile_triggers_compile() {
+        let mut harness = ProjectCompilerHarness::ignoring_first_sync(&default_files());
+        assert_eq!(harness.compile_primary().error_cnt(), 0);
+
+        let missing = read_error_change(&harness.workspace, DEP);
+        harness.apply_update(&missing, false);
+        assert_ne!(harness.compile_pending().error_cnt(), 0);
+
+        // The watcher finds the restored file while it updates its watches.
+        let restored = harness
+            .workspace
+            .update_source(DEP, "#let value = [restored]");
+        harness.apply_update(&restored, true);
+
+        assert_fs_reason(&harness.compiler);
+        let artifact = harness.compile_pending();
+        assert_eq!(artifact.error_cnt(), 0);
+        assert_eq!(
+            source_text(&artifact, &harness.workspace, DEP),
+            "#let value = [restored]"
+        );
+    }
+
+    #[test]
+    fn first_sync_ignores_files_with_unsaved_changes() {
+        let mut harness = ProjectCompilerHarness::ignoring_first_sync(&default_files());
+        let unsaved = insert_source_change(&harness.workspace, DEP, "#let value = [unsaved]");
+        unsaved.apply_as_memory_to_project(&mut harness.compiler);
+        assert_eq!(harness.compile_primary().error_cnt(), 0);
+
+        let on_disk = MockChange::new(harness.workspace.sync_changeset());
+        harness.apply_update(&on_disk, true);
+
+        assert!(!harness.compiler.primary.reason.any());
     }
 
     fn assert_fs_reason(compiler: &MockProjectCompiler<()>) {
