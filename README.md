@@ -13,6 +13,7 @@
 > - Support for the BBEdit editor, with scripts that show the cursor line in the preview or in Skim, see [editors/bbedit](/editors/bbedit).
 > - Fix: `tinymist generate-script` writes commands that `tinymist compile` accepts ([#2790](https://github.com/Myriad-Dreamin/tinymist/pull/2790)).
 > - Fix: `tinymist compile --save-lock` keeps the `--input` values ([#2791](https://github.com/Myriad-Dreamin/tinymist/pull/2791)).
+> - Files that briefly vanish during a save no longer leave a lasting "file not found" error ([#2697](https://github.com/Myriad-Dreamin/tinymist/issues/2697)).
 > - Fix by others: completion keeps working while the document has errors ([#2785](https://github.com/Myriad-Dreamin/tinymist/pull/2785)).
 > - Fix by others: a memory leak in the language server ([#2735](https://github.com/Myriad-Dreamin/tinymist/pull/2735)).
 >
