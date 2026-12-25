@@ -14,6 +14,7 @@
 > - Fix: `tinymist generate-script` writes commands that `tinymist compile` accepts ([#2790](https://github.com/Myriad-Dreamin/tinymist/pull/2790)).
 > - Fix: `tinymist compile --save-lock` keeps the `--input` values ([#2791](https://github.com/Myriad-Dreamin/tinymist/pull/2791)).
 > - Files that briefly vanish during a save no longer leave a lasting "file not found" error ([#2697](https://github.com/Myriad-Dreamin/tinymist/issues/2697)).
+> - Edits made while a file is read for the first time no longer leave old content in the preview and exports ([#2738](https://github.com/Myriad-Dreamin/tinymist/issues/2738)).
 > - Fix by others: completion keeps working while the document has errors ([#2785](https://github.com/Myriad-Dreamin/tinymist/pull/2785)).
 > - Fix by others: a memory leak in the language server ([#2735](https://github.com/Myriad-Dreamin/tinymist/pull/2735)).
 >
