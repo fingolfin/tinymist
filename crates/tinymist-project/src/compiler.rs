@@ -689,19 +689,23 @@ impl<F: CompilerFeat + Send + Sync + 'static, Ext: Default + 'static> ProjectCom
 
                 // Apply file system changes.
                 let dirty_tick = &mut self.dirty_shadow_logical_tick;
-                let (mut changes, is_sync, event) = event.split_with_is_sync();
-                // Compiles read the unsaved content of these files instead.
-                let shadowed_changes = FileChangeSet::new_inserts(
-                    changes
-                        .inserts
-                        .extract_if(.., |(path, _)| self.estimated_shadow_files.contains(path))
-                        .collect(),
-                );
-                let changes =
-                    std::iter::repeat_n((changes, shadowed_changes), 1 + self.dedicates.len());
+                let (changes, is_sync, event) = event.split_with_is_sync();
+                let changes = std::iter::repeat_n(changes, 1 + self.dedicates.len());
                 let proj = std::iter::once(&mut self.primary).chain(self.dedicates.iter_mut());
 
-                for (proj, (changes, shadowed_changes)) in proj.zip(changes) {
+                for (proj, mut changes) in proj.zip(changes) {
+                    // The last compile did not read these files, or read their unsaved
+                    // content instead.
+                    let unread_changes = FileChangeSet::new_inserts(
+                        changes
+                            .inserts
+                            .extract_if(.., |(path, _)| {
+                                !proj.deps.contains(path)
+                                    || self.estimated_shadow_files.contains(path)
+                            })
+                            .collect(),
+                    );
+
                     log::debug!(
                         "ProjectCompiler({}, rev={}): fs changes applying",
                         proj.verse.revision.get(),
@@ -725,7 +729,7 @@ impl<F: CompilerFeat + Send + Sync + 'static, Ext: Default + 'static> ProjectCom
                         drop(vfs);
 
                         let changed = verse.vfs_changed();
-                        verse.vfs().notify_fs_changes(shadowed_changes);
+                        verse.vfs().notify_fs_changes(unread_changes);
                         changed
                     });
 
