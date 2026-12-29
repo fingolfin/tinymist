@@ -1882,6 +1882,29 @@ mod tests {
             .is_err()
     }
 
+    /// See <https://github.com/Myriad-Dreamin/tinymist/issues/2738>.
+    #[test]
+    fn edit_before_running_compile_reads_file_triggers_compile() {
+        let mut harness = ProjectCompilerHarness::new(&default_files());
+        harness
+            .compiler
+            .process(Interrupt::Compile(ProjectInsId::PRIMARY));
+        let handler = harness.compiler.handler.clone();
+        let running_compile = harness.compiler.primary.may_compile(&handler).unwrap();
+
+        let unsaved = insert_source_change(&harness.workspace, DEP, "#let value = [unsaved]");
+        unsaved.apply_as_memory_to_project(&mut harness.compiler);
+        let artifact = running_compile();
+        harness.compiler.process(Interrupt::Compiled(artifact));
+
+        assert_mem_reason(&harness.compiler);
+        let artifact = harness.compile_pending();
+        assert_eq!(
+            source_text(&artifact, &harness.workspace, DEP),
+            "#let value = [unsaved]"
+        );
+    }
+
     fn assert_fs_reason(compiler: &MockProjectCompiler<()>) {
         assert!(
             compiler.primary.reason.by_fs_events,

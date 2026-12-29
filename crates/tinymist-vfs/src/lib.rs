@@ -335,9 +335,13 @@ impl<M: PathAccessModel + Sized> Vfs<M> {
     /// Obtains an object to revise. The object will update the original vfs
     /// when it is dropped.
     pub fn revise(&mut self) -> RevisingVfs<'_, M> {
-        let managed = self.managed.lock().clone();
-        let paths = self.paths.lock().clone();
+        let mut managed = self.managed.lock().clone();
         let goal_revision = self.revision.checked_add(1).expect("revision overflowed");
+        // Snapshots of the current revision may still be reading these files. The
+        // next revision must not share the results. A finished read has recorded its
+        // path, so this has to happen before cloning the paths.
+        managed.renew_unread(goal_revision);
+        let paths = self.paths.lock().clone();
 
         RevisingVfs {
             managed,
@@ -355,7 +359,10 @@ impl<M: PathAccessModel + Sized> Vfs<M> {
 
     /// Reads a file by id.
     pub fn read(&self, fid: FileId) -> FileResult<Bytes> {
-        let bytes = self.managed.lock().slot(fid, |entry| entry.bytes.clone());
+        let bytes = self
+            .managed
+            .lock()
+            .slot(fid, self.revision, |entry| entry.bytes.clone());
 
         self.read_content(&bytes, fid).clone()
     }
@@ -363,10 +370,9 @@ impl<M: PathAccessModel + Sized> Vfs<M> {
     /// Reads a source file by id. It is preferred to be used for source files
     /// so that parsing is reused across editions.
     pub fn source(&self, file_id: FileId) -> FileResult<Source> {
-        let (bytes, source) = self
-            .managed
-            .lock()
-            .slot(file_id, |entry| (entry.bytes.clone(), entry.source.clone()));
+        let (bytes, source) = self.managed.lock().slot(file_id, self.revision, |entry| {
+            (entry.bytes.clone(), entry.source.clone())
+        });
 
         let source = source.get_or_init(|| {
             let content = self
@@ -480,22 +486,19 @@ impl<M: PathAccessModel + Sized> RevisingVfs<'_, M> {
     }
 
     fn invalidate_path(&mut self, path: &Path, snap: Option<&FileSnapshot>) {
-        if let Some(fids) = self.paths.get(path) {
-            if fids.is_empty() {
-                return;
-            }
+        let fids = self.paths.get(path).cloned().unwrap_or_default();
 
-            // Always changes view if snap is none.
-            self.view_changed |= snap.is_none();
-            for fid in fids.clone() {
-                self.invalidate_file_id(fid, snap);
-            }
+        // Always changes view if snap is none. Also changes view if the file is not
+        // read yet, because a snapshot of the current revision may read it later.
+        self.view_changed |= snap.is_none() || fids.is_empty();
+        for fid in fids {
+            self.invalidate_file_id(fid, snap);
         }
     }
 
     fn invalidate_file_id(&mut self, file_id: FileId, snap: Option<&FileSnapshot>) {
         let mut changed = false;
-        self.managed.slot(file_id, |e| {
+        self.managed.slot(file_id, self.goal_revision, |e| {
             if let Some(snap) = snap {
                 let may_read_bytes = e.bytes.get().map(|b| &b.2);
                 match (snap, may_read_bytes) {
@@ -509,9 +512,7 @@ impl<M: PathAccessModel + Sized> RevisingVfs<'_, M> {
                 }
             }
 
-            e.changed_at = self.goal_revision.get();
-            e.bytes = Arc::default();
-            e.source = Arc::default();
+            *e = VfsEntry::new(self.goal_revision);
             changed = true;
         });
         self.view_changed |= changed;
@@ -589,11 +590,23 @@ impl<M: PathAccessModel + Sized> RevisingVfs<'_, M> {
 
 type BytesQuery = Arc<OnceLock<(Option<ImmutPath>, usize, FileResult<Bytes>)>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct VfsEntry {
     changed_at: usize,
     bytes: BytesQuery,
     source: Arc<OnceLock<FileResult<Source>>>,
+}
+
+impl VfsEntry {
+    /// Creates an unread entry. Whether the file changed before `revision` is
+    /// unknown, so it counts as changed at that revision.
+    fn new(revision: NonZeroUsize) -> Self {
+        Self {
+            changed_at: revision.get(),
+            bytes: Arc::default(),
+            source: Arc::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -604,17 +617,34 @@ struct EntryMap {
 type EntryId = NonZeroU16;
 
 impl EntryMap {
-    /// Read a slot.
+    /// Read a slot. Creates it at the given revision if it is missing.
     #[inline(always)]
-    fn slot<T>(&mut self, id: FileId, f: impl FnOnce(&mut VfsEntry) -> T) -> T {
+    fn slot<T>(
+        &mut self,
+        id: FileId,
+        revision: NonZeroUsize,
+        f: impl FnOnce(&mut VfsEntry) -> T,
+    ) -> T {
         let id = Self::key(id);
         if let Some(entry) = self.entries.get_mut(&id) {
             f(entry)
         } else {
-            let mut entry = VfsEntry::default();
+            let mut entry = VfsEntry::new(revision);
             let res = f(&mut entry);
             self.entries.insert_mut(id, entry);
             res
+        }
+    }
+
+    /// Detaches the entries whose content is not read yet from the readers of
+    /// other maps, and marks them as changed at the given revision.
+    fn renew_unread(&mut self, revision: NonZeroUsize) {
+        let is_unread = |entry: &VfsEntry| entry.bytes.get().is_none();
+        let unread = self.entries.iter().filter(|(_, entry)| is_unread(entry));
+        let unread = unread.map(|(id, _)| *id).collect::<Vec<_>>();
+
+        for id in unread {
+            self.entries.insert_mut(id, VfsEntry::new(revision));
         }
     }
 
@@ -824,5 +854,94 @@ mod tests {
 
         assert_eq!(vfs.source(dep_id).unwrap().text(), "#let dep = 1");
         assert_eq!(vfs.source(main_id).unwrap().text(), "#let value = 0");
+    }
+
+    /// Pauses in the first read of a file, after its content is fetched.
+    #[derive(Clone)]
+    struct PausingAccess {
+        inner: crate::mock::MockPathAccess,
+        paused_path: std::path::PathBuf,
+        barrier: std::sync::Arc<std::sync::Barrier>,
+    }
+
+    impl crate::PathAccessModel for PausingAccess {
+        fn content(&self, src: &std::path::Path) -> crate::FileResult<crate::Bytes> {
+            let content = self.inner.content(src);
+            if src == self.paused_path {
+                self.barrier.wait();
+                self.barrier.wait();
+            }
+            content
+        }
+    }
+
+    /// See <https://github.com/Myriad-Dreamin/tinymist/issues/2738>.
+    #[test]
+    fn change_during_first_read_is_not_overwritten_by_that_read() {
+        use crate::mock::{MockRootResolver, MockWorkspace};
+        use std::sync::{Arc, Barrier};
+
+        let workspace = MockWorkspace::default_builder()
+            .file("main.typ", "#include \"dep.typ\"")
+            .file("dep.typ", "before")
+            .build();
+        let main_id = workspace.file_id("main.typ").unwrap();
+        let dep_id = workspace.file_id("dep.typ").unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut vfs = crate::Vfs::new(
+            Arc::new(MockRootResolver),
+            PausingAccess {
+                inner: workspace.access_model(),
+                paused_path: workspace.path("dep.typ"),
+                barrier: barrier.clone(),
+            },
+        );
+        vfs.source(main_id).unwrap();
+
+        let compiled_revision = vfs.revision();
+        let snapshot = vfs.snapshot();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| snapshot.source(dep_id).unwrap());
+
+            barrier.wait();
+            workspace
+                .update_source("dep.typ", "after")
+                .apply_to_vfs(&mut vfs);
+            workspace
+                .update_source("main.typ", "#include \"dep.typ\" ")
+                .apply_to_vfs(&mut vfs);
+            barrier.wait();
+
+            assert_eq!(reader.join().unwrap().text(), "before");
+        });
+
+        assert!(!vfs.is_clean_compile(compiled_revision.get(), &[dep_id]));
+        assert_eq!(vfs.source(dep_id).unwrap().text(), "after");
+
+        workspace
+            .update_source("dep.typ", "later")
+            .apply_to_vfs(&mut vfs);
+        assert_eq!(vfs.source(dep_id).unwrap().text(), "later");
+    }
+
+    #[test]
+    fn change_of_unread_file_is_not_overwritten_by_older_snapshot() {
+        use crate::mock::MockWorkspace;
+
+        let workspace = MockWorkspace::default_builder()
+            .file("dep.typ", "before")
+            .build();
+        let mut vfs = workspace.vfs();
+        let dep_id = workspace.file_id("dep.typ").unwrap();
+
+        let snapshot = vfs.snapshot();
+        let unsaved = crate::Bytes::from_string("unsaved".to_owned());
+        vfs.revise()
+            .map_shadow(&workspace.path("dep.typ"), Ok(unsaved).into())
+            .unwrap();
+
+        assert_eq!(snapshot.source(dep_id).unwrap().text(), "before");
+        assert_eq!(vfs.source(dep_id).unwrap().text(), "unsaved");
+        assert!(!vfs.is_clean_compile(snapshot.revision().get(), &[dep_id]));
     }
 }
