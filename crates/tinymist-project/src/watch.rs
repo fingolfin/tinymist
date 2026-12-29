@@ -135,10 +135,7 @@ enum WatchState {
     Stable,
     /// The file is empty or removed, but there is a chance that the file is not
     /// stable. So we need to recheck the file after a while.
-    EmptyOrRemoval {
-        recheck_at: usize,
-        payload: FileSnapshot,
-    },
+    EmptyOrRemoval { recheck_at: usize },
 }
 
 /// By default, the state is stable.
@@ -544,7 +541,7 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
             // current content is ok
             (None, ..) | (Some(Err(..)), Ok(..)) => {}
             // Meet some error currently
-            (Some(it), Err(err)) => match &mut entry.state {
+            (Some(it), Err(err)) => match entry.state {
                 // If the file is stable, check whether the editor is removing
                 // or truncating the file. They are possibly flushing the file
                 // but not finished yet.
@@ -552,7 +549,6 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
                     if matches!(err.as_ref(), FileError::NotFound(..) | FileError::Other(..)) {
                         entry.state = WatchState::EmptyOrRemoval {
                             recheck_at: self.logical_tick,
-                            payload: file.clone(),
                         };
                         entry.prev = Some(file);
                         let event = UndeterminedNotifyEvent {
@@ -573,11 +569,7 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
 
                 // Very complicated case of check error sequence, so we simplify
                 // a bit, we regard any subsequent error as the same error.
-                WatchState::EmptyOrRemoval { payload, .. } => {
-                    // update payload
-                    *payload = file;
-                    return None;
-                }
+                WatchState::EmptyOrRemoval { .. } => return None,
             },
             // Compare content for transitional the state
             (Some(Ok(prev_content)), Ok(next_content)) => {
@@ -594,7 +586,6 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
                         if next_content.is_empty() {
                             entry.state = WatchState::EmptyOrRemoval {
                                 recheck_at: self.logical_tick,
-                                payload: file.clone(),
                             };
                             entry.prev = Some(file);
                             let event = UndeterminedNotifyEvent {
@@ -644,27 +635,29 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
         // Check whether the entry is still valid
         let entry = self.watched_entries.get_mut(&event.path)?;
 
-        // Check the state of the entry
-        match std::mem::take(&mut entry.state) {
-            // If the entry is stable, we do nothing
-            WatchState::Stable => {}
-            // If the entry is not stable, and no other event is produced after
-            // this event, we send the event to the consumer.
-            WatchState::EmptyOrRemoval {
-                recheck_at,
-                payload,
-            } => {
-                if recheck_at == event.at_logical_tick {
-                    log::debug!("notify event real happened {event:?}, state: {payload:?}");
+        // Only the latest recheck of an unstable entry counts.
+        match entry.state {
+            WatchState::EmptyOrRemoval { recheck_at } if recheck_at == event.at_logical_tick => {}
+            _ => return None,
+        }
+        entry.state = WatchState::Stable;
 
-                    // Send the underlying change to the consumer
-                    let mut changeset = FileChangeSet::default();
-                    changeset.inserts.push((event.path, payload));
+        // The file may have been restored without another event, e.g. because
+        // moving it away ended the watch. Watch it before reading it, so that no
+        // change in between is lost.
+        if entry.seen {
+            self.watch_file_if_needed(&event.path, true);
+        }
+        let file = FileSnapshot::from(self.inner.content(&event.path));
+        log::debug!("recheck event {event:?} confirmed, state: {file:?}");
 
-                    (self.interrupted_by_events)(FilesystemEvent::Update(changeset, false));
-                }
-            }
-        };
+        let entry = self.watched_entries.get_mut(&event.path)?;
+        entry.prev = Some(file.clone());
+
+        // Send the underlying change to the consumer
+        let mut changeset = FileChangeSet::default();
+        changeset.inserts.push((event.path, file));
+        (self.interrupted_by_events)(FilesystemEvent::Update(changeset, false));
 
         Some(())
     }
@@ -1485,6 +1478,158 @@ mod tests {
             })
             .await;
         harness.assert_no_events();
+    }
+
+    /// See <https://github.com/Myriad-Dreamin/tinymist/issues/2697>.
+    #[tokio::test(flavor = "current_thread")]
+    async fn recheck_reads_restored_file_and_watches_it_again() {
+        let mut harness = NotifyActorHarness::new();
+        let dep = test_path("recheck-restored.yml");
+
+        harness.access.set_content(&dep, "saved");
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+        harness.take_events();
+        harness.take_commands();
+
+        // An editor moves the file away and writes it anew. The first step ends
+        // the watch, so no event reports the second one.
+        harness.access.set_missing(&dep);
+        harness
+            .apply(MatrixInput::WatcherEvent {
+                kind: notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                paths: vec![dep.clone()],
+            })
+            .await;
+        harness.assert_no_events();
+        assert_eq!(harness.take_commands(), vec![unwatch(&dep)]);
+
+        harness.access.set_content(&dep, "saved again");
+        harness
+            .apply(MatrixInput::DelayedRecheck(dep.clone()))
+            .await;
+
+        let events = harness.take_events();
+        assert_eq!(events.len(), 1);
+        assert_update(
+            &events[0],
+            false,
+            &[(&dep, ExpectedSnapshot::Content("saved again"))],
+        );
+        assert_eq!(harness.take_commands(), vec![watch(&dep)]);
+        harness.assert_watching(&dep, true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recheck_reads_file_written_after_truncation() {
+        let mut harness = NotifyActorHarness::new();
+        let dep = test_path("recheck-truncated.typ");
+
+        harness.access.set_content(&dep, "saved");
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+        harness.take_events();
+
+        harness.access.set_empty(&dep);
+        harness
+            .apply(MatrixInput::WatcherEvent {
+                kind: modify_data_event(),
+                paths: vec![dep.clone()],
+            })
+            .await;
+        harness.assert_no_events();
+
+        harness.access.set_content(&dep, "saved again");
+        harness
+            .apply(MatrixInput::DelayedRecheck(dep.clone()))
+            .await;
+
+        let events = harness.take_events();
+        assert_eq!(events.len(), 1);
+        assert_update(
+            &events[0],
+            false,
+            &[(&dep, ExpectedSnapshot::Content("saved again"))],
+        );
+
+        // The late event of the write reports nothing new.
+        harness
+            .apply(MatrixInput::WatcherEvent {
+                kind: modify_data_event(),
+                paths: vec![dep.clone()],
+            })
+            .await;
+        harness.assert_no_events();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outdated_recheck_keeps_newer_recheck_pending() {
+        let mut harness = NotifyActorHarness::new();
+        let dep = test_path("recheck-outdated.typ");
+
+        harness.access.set_content(&dep, "saved");
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+
+        let modified = || MatrixInput::WatcherEvent {
+            kind: modify_data_event(),
+            paths: vec![dep.clone()],
+        };
+        harness.access.set_empty(&dep);
+        harness.apply(modified()).await;
+        let outdated_recheck_at = harness.pending_recheck_at(&dep);
+        harness.access.set_content(&dep, "saved again");
+        harness.apply(modified()).await;
+        harness.access.set_empty(&dep);
+        harness.apply(modified()).await;
+        let recheck_at = harness.pending_recheck_at(&dep);
+        harness.take_events();
+
+        for (at, expected_events) in [(outdated_recheck_at, 0), (recheck_at, 1)] {
+            harness
+                .apply(MatrixInput::DelayedRecheckAt {
+                    path: dep.clone(),
+                    recheck_at: at,
+                })
+                .await;
+
+            let events = harness.take_events();
+            assert_eq!(events.len(), expected_events);
+            for event in &events {
+                assert_update(event, false, &[(&dep, ExpectedSnapshot::Content(""))]);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recheck_does_not_watch_removed_dependency() {
+        let mut harness = NotifyActorHarness::new();
+        let dep = test_path("recheck-removed-dependency.typ");
+
+        harness.access.set_content(&dep, "saved");
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+        harness.access.set_missing(&dep);
+        harness
+            .apply(MatrixInput::WatcherEvent {
+                kind: notify::EventKind::Remove(RemoveKind::File),
+                paths: vec![dep.clone()],
+            })
+            .await;
+        harness.apply(MatrixInput::SyncDependency(vec![])).await;
+        harness.take_commands();
+
+        harness.access.set_content(&dep, "saved again");
+        harness
+            .apply(MatrixInput::DelayedRecheck(dep.clone()))
+            .await;
+
+        assert_eq!(harness.take_commands(), vec![]);
+        harness.assert_watching(&dep, false);
     }
 
     #[tokio::test(flavor = "current_thread")]
